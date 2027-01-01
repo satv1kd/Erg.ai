@@ -13,6 +13,8 @@ import stroke_styles
 
 load_dotenv(override=True)
 
+CHAT_MODEL = "gpt-5.4-mini"
+
 
 
 #TODO: eventually move all helper functions here
@@ -215,7 +217,7 @@ def gpt_wrapper(knee_user, body_user, timing=None, style=None):
 
     client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
     response = client.chat.completions.create(
-        model="gpt-5.4-mini",
+        model=CHAT_MODEL,
         messages=[
             {"role": "system", "content": system},
             {"role": "user", "content": user}
@@ -224,6 +226,32 @@ def gpt_wrapper(knee_user, body_user, timing=None, style=None):
     feedback = response.choices[0].message.content
 
     return feedback
+
+def chat_system_prompt(metrics=None, last_cue=None, style=None):
+    """System prompt for answering the athlete's spoken questions during a session.
+    metrics: stroke_metrics text for their latest strokes, or None before any are detected."""
+    optimal_stroke = textwrap.indent(stroke_styles.format_style(style or stroke_styles.get_style()), "    ")
+    return f"""
+    You are an experienced rowing coach talking with an athlete while they row on the erg.
+    Your replies are spoken aloud.
+
+    Optimal stroke (slight variations are fine but user strokes should follow this):
+{optimal_stroke}
+
+    The athlete's latest strokes, measured from video:
+    {metrics or "No complete strokes detected yet."}
+
+    The last cue you gave: {last_cue or "none yet"}
+
+    Rules:
+    - Answer the question first, in 1-3 short sentences. No lists, markdown or symbols
+    - Base what you say about their technique on the measurements above. Describe timing in
+      words (early in the drive, start of the recovery), not percentages
+    - If the measurements can't answer the question, say so instead of guessing. Handle height,
+      grip, foot position and power aren't measured
+    - The question is a speech transcript. It may start with the wake phrase "hey erg AI",
+      possibly misheard, and may contain other transcription mistakes
+    """
 
 # ------------------Real-time coaching helpers------------------
 

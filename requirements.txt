@@ -9,3 +9,4 @@ python-dotenv>=1.0
 matplotlib>=3.8
 google-cloud-texttospeech>=2.29.0
 sounddevice>=0.5.6
+vosk>=0.3.44
