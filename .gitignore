@@ -27,6 +27,7 @@ node_modules/
 *.sw?
 # OS specific
 
+stroke_styles.db
 models/
 google-cloud-sdk/
 

@@ -1,6 +1,7 @@
 import math
 import json
 import re
+import textwrap
 from dataclasses import dataclass
 import numpy as np
 import os
@@ -8,7 +9,11 @@ import matplotlib.pyplot as plt
 from openai import OpenAI
 from dotenv import load_dotenv
 
+import stroke_styles
+
 load_dotenv(override=True)
+
+CHAT_MODEL = "gpt-5.4-mini"
 
 
 
@@ -131,16 +136,13 @@ def compare_ref(pose_list, ref_list):
     print(f"Body angle deviates {round(body_rmse)}% from the reference stroke on average")
     return p_knee_angles, p_body_angles, r_knee_angles, r_body_angles, max_knee_diff, max_knee_loc, max_body_diff, max_body_loc
 
-def gpt_wrapper(knee_user, body_user, knee_ref, body_ref, max_knee_d, max_knee_l, max_body_d, max_body_l,
-                timing=None, ref_timing=None):
-    # timing / ref_timing: StrokeTiming with the detected catch and finish on the 0-100% curves.
-    # Without them, assume 0% = catch and the body-angle minimum (max layback) = finish.
+def stroke_metrics(knee_user, body_user, timing=None):
+    """The athlete's stroke as prompt text: rhythm, body timing and speeds, key angles."""
+    # timing: StrokeTiming with the detected catch and finish on the 0-100% curves.
+    # Without it, assume 0% = catch and the body-angle minimum (max layback) = finish.
     # Initialization
     user_body_finish_angle = min(body_user)
     user_body_finish_time = body_user.index(user_body_finish_angle) + 1 # 1 indexed (1-100%)
-    ref_body_finish_angle = min(body_ref)
-    ref_body_finish_time = body_ref.index(ref_body_finish_angle) + 1
-    diff = user_body_finish_angle - ref_body_finish_angle # -diff: body farther back, +diff: body farther forward
     THRESHOLD = 0.2  # tune as necessary
 
     # User calculations
@@ -153,41 +155,50 @@ def gpt_wrapper(knee_user, body_user, knee_ref, body_ref, max_knee_d, max_knee_l
     body_u_open_vel = round((user_body_finish_angle - body_user[body_u_open_idx]) / (user_body_finish_time - body_u_open_idx), 2)
     body_u_close_vel = round((body_user[stable_u_b_finish_idx] - user_body_finish_angle) / (stable_u_b_finish_idx - user_body_finish_time), 2)
 
-    # Ref calculations
-    body_r_gradient = np.gradient(body_ref)
-    # plt.plot(body_ref)
-    # plt.plot(body_user)
-    # plt.plot(body_r_gradient)
-    # plt.show()
-    extrema_r = np.where(abs(body_r_gradient) < THRESHOLD)[0]
-    candidates_r = extrema_r[extrema_r <= 25]
-    settled_r = extrema_r[extrema_r >= 60]
-    stable_r_b_finish_idx = settled_r[0] if len(settled_r) > 0 else len(body_ref) - 1
-    body_r_open_idx = candidates_r[-1] if len(candidates_r) > 0 else 0
-    body_r_open_vel = round((ref_body_finish_angle - body_ref[body_r_open_idx]) / (ref_body_finish_time - body_r_open_idx), 2)
-    body_r_close_vel = round((body_ref[stable_r_b_finish_idx] - ref_body_finish_angle) / (stable_r_b_finish_idx - ref_body_finish_time), 2)
+    if timing is None:
+        timing = StrokeTiming(0, user_body_finish_time, 100)
+    # Velocities above are degrees per 1% of the curve; convert to degrees/second when the clock is known
+    if timing.span_s:
+        to_s = 100 / timing.span_s
+        open_vel = f"{abs(round(body_u_open_vel * to_s, 1))}°/s"
+        close_vel = f"{abs(round(body_u_close_vel * to_s, 1))}°/s"
+    else:
+        open_vel, close_vel = f"{abs(body_u_open_vel)}° per 1% of stroke", f"{abs(body_u_close_vel)}° per 1% of stroke"
 
-    # Comparisons
-    print(body_u_open_vel, body_r_open_vel)
-    print(body_u_close_vel, body_r_close_vel)
-    open_percent_diff = round(((body_u_open_vel / body_r_open_vel) - 1) * 100) # format: x% faster than ref
-    close_percent_diff = round(((body_u_close_vel / body_r_close_vel) - 1) * 100)
-    fast_or_slow_o = "faster" if open_percent_diff > 0 else "slower"
-    fast_or_slow_c = "faster" if close_percent_diff > 0 else "slower"
+    if timing.drive_s is not None:
+        rhythm = (f"- Drive {timing.drive_s:.2f}s, recovery {timing.recovery_s:.2f}s "
+                  f"(1:{timing.recovery_s / timing.drive_s:.1f} ratio, ~{60 / (timing.drive_s + timing.recovery_s):.0f} spm)")
+    else:
+        rhythm = "- Drive and recovery durations unknown"
+    rhythm += f"\n    - Drive is {timing.drive_share:.0%} of the stroke"
 
-    system = """
+    return f"""
+    Stroke rhythm:
+    {rhythm}
+
+    User metrics:
+    - Body starts opening {timing.describe(body_u_open_idx)}
+    - Maximum layback {timing.describe(user_body_finish_time)}, body angle {user_body_finish_angle}°
+    - Body settles forward again {timing.describe(stable_u_b_finish_idx)}
+    - Body opening speed: {open_vel}
+    - Body closing speed: {close_vel}
+    - Body angle at catch: {body_user[0]}°
+    - Knee angle at catch: {knee_user[0]}°
+
+    Angles: body angle is measured from vertical (0° upright, positive leaning forward,
+    negative leaning back). Knee angle is 180° with the leg straight, smaller when bent.
+     """
+
+def gpt_wrapper(knee_user, body_user, timing=None, style=None):
+    # Only the athlete's own metrics are sent; the model judges them against the style text
+    # style: a stroke_styles row describing the optimal stroke; None uses the default (row 1)
+    optimal_stroke = textwrap.indent(stroke_styles.format_style(style or stroke_styles.get_style()), "    ")
+    system = f"""
     You are an experienced rowing coach providing feedback on an athlete's erg stroke. 
 
     Optimal stroke (slight variations are fine but user strokes should follow this):
-    - Body held forward in the catch and stable during first half of drive
-        - Hips and torso should move as one unit 
-    - Body opens through second half of drive as hips are moving
-        - Don't open the back as soon as you push with the legs
-    - For the recovery reset arms first, then the body, then finally the knees
-        - Arms and body must be set in recovery position before the slide moves
-        - Small overlap between body and arm motion is fine, especially at higher stroke ratings
-    
-    
+{optimal_stroke}
+
     Rules:
     - Give exactly 1-2 coaching cues, prioritized by impact
     - Be specific about timing. Use numbers to guide your response but timestamps should be qualitative
@@ -202,56 +213,11 @@ def gpt_wrapper(knee_user, body_user, knee_ref, body_ref, max_knee_d, max_knee_l
     them, e.g. "halfway through the drive". Speak in those terms, not percentages.
     
     """
-    '''
-    (reference: {body_r_open_idx}%)
-    (reference: {ref_body_finish_time}%)
-    (reference: {body_r_open_vel}°/s, user is {abs(open_percent_diff)}% {fast_or_slow_o})
-    (reference: {body_r_close_vel}°/s, user is {abs(close_percent_diff)}% {fast_or_slow_c})
-    (reference: {body_ref[0]}°)
-    (reference: {knee_ref[0]}°)
-    Peak body angle deviation: {max_body_d}° at {max_body_l}% of the stroke
-    Peak knee angle deviation: {max_knee_d}° at {max_knee_l}% of the stroke 
-    '''
-    if timing is None:
-        timing = StrokeTiming(0, user_body_finish_time, 100)
-    if ref_timing is None:
-        ref_timing = StrokeTiming(0, ref_body_finish_time, 100)
-
-    # Velocities above are degrees per 1% of the curve; convert to degrees/second when the clock is known
-    if timing.span_s:
-        to_s = 100 / timing.span_s
-        open_vel = f"{abs(round(body_u_open_vel * to_s, 1))}°/s"
-        close_vel = f"{abs(round(body_u_close_vel * to_s, 1))}°/s"
-    else:
-        open_vel, close_vel = f"{abs(body_u_open_vel)}° per 1% of stroke", f"{abs(body_u_close_vel)}° per 1% of stroke"
-
-    if timing.drive_s is not None:
-        rhythm = (f"- Drive {timing.drive_s:.2f}s, recovery {timing.recovery_s:.2f}s "
-                  f"(1:{timing.recovery_s / timing.drive_s:.1f} ratio, ~{60 / (timing.drive_s + timing.recovery_s):.0f} spm)")
-    else:
-        rhythm = "- Drive and recovery durations unknown"
-    rhythm += (f"\n    - Drive is {timing.drive_share:.0%} of the stroke "
-               f"(reference: {ref_timing.drive_share:.0%})")
-
-    user = f"""
-    Stroke rhythm:
-    {rhythm}
-
-    User metrics (reference in brackets):
-    - Body starts opening {timing.describe(body_u_open_idx)} [{ref_timing.describe(body_r_open_idx)}]
-    - Maximum layback {timing.describe(user_body_finish_time)} [{ref_timing.describe(ref_body_finish_time)}]
-    - Body settles forward again {timing.describe(stable_u_b_finish_idx)} [{ref_timing.describe(stable_r_b_finish_idx)}]
-    - Body opening speed: {open_vel}, {abs(open_percent_diff)}% {fast_or_slow_o} than reference
-    - Body closing speed: {close_vel}, {abs(close_percent_diff)}% {fast_or_slow_c} than reference
-    - Body angle at catch: {body_user[0]}° [{body_ref[0]}°]
-    - Knee angle at catch: {knee_user[0]}° [{knee_ref[0]}°]
-    - Largest body-angle gap: {round(max_body_d)}° {timing.describe(max_body_l)}
-    - Largest knee-angle gap: {round(max_knee_d)}° {timing.describe(max_knee_l)}
-     """
+    user = stroke_metrics(knee_user, body_user, timing)
 
     client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
     response = client.chat.completions.create(
-        model="gpt-5.4-mini",
+        model=CHAT_MODEL,
         messages=[
             {"role": "system", "content": system},
             {"role": "user", "content": user}
@@ -260,6 +226,32 @@ def gpt_wrapper(knee_user, body_user, knee_ref, body_ref, max_knee_d, max_knee_l
     feedback = response.choices[0].message.content
 
     return feedback
+
+def chat_system_prompt(metrics=None, last_cue=None, style=None):
+    """System prompt for answering the athlete's spoken questions during a session.
+    metrics: stroke_metrics text for their latest strokes, or None before any are detected."""
+    optimal_stroke = textwrap.indent(stroke_styles.format_style(style or stroke_styles.get_style()), "    ")
+    return f"""
+    You are an experienced rowing coach talking with an athlete while they row on the erg.
+    Your replies are spoken aloud.
+
+    Optimal stroke (slight variations are fine but user strokes should follow this):
+{optimal_stroke}
+
+    The athlete's latest strokes, measured from video:
+    {metrics or "No complete strokes detected yet."}
+
+    The last cue you gave: {last_cue or "none yet"}
+
+    Rules:
+    - Answer the question first, in 1-3 short sentences. No lists, markdown or symbols
+    - Base what you say about their technique on the measurements above. Describe timing in
+      words (early in the drive, start of the recovery), not percentages
+    - If the measurements can't answer the question, say so instead of guessing. Handle height,
+      grip, foot position and power aren't measured
+    - The question is a speech transcript. It may start with the wake phrase "hey erg AI",
+      possibly misheard, and may contain other transcription mistakes
+    """
 
 # ------------------Real-time coaching helpers------------------
 
@@ -334,17 +326,6 @@ def _catch_finish_indices(xs):
     # (max x) after the finish
     finish = int(np.argmin(xs))
     return finish, finish + int(np.argmax(xs[finish:]))
-
-
-def timing_from_poses(poses, shoulder='12'):
-    """StrokeTiming from frame indices alone (no clock), e.g. for reference strokes.
-    Assumes the detector lag is the same at both catches, so catch_pct = next_catch_pct - 100."""
-    xs = [p[0] for p in poses[shoulder]]
-    if len(xs) < 2:
-        return None
-    finish, next_catch = _catch_finish_indices(xs)
-    pct = lambda i: i / (len(xs) - 1) * 100
-    return StrokeTiming(pct(next_catch) - 100, pct(finish), pct(next_catch))
 
 
 @dataclass
@@ -478,58 +459,16 @@ def average_angle_curves(strokes_poses):
     return [round(float(v), 1) for v in knee], [round(float(v), 1) for v in body]
 
 
-def _load_reference_batch(path, batch_index):
-    with open(path, 'r') as file:
-        batches = [b for b in json.load(file) if b]
-    return batches[batch_index]
-
-
-def load_reference_timing(path='ten_strokes.json', batch_index=0):
-    # Catch/finish positions of the reference strokes (no clock stored, so no seconds)
-    timings = []
-    for stroke in _load_reference_batch(path, batch_index):
-        try:
-            timings.append(timing_from_poses(stroke))
-        except (KeyError, ValueError):
-            continue
-    return average_stroke_timing(timings)
-
-
-def load_reference_curves(path='ten_strokes.json', batch_index=0, aspect=16/9):
-    # Reference coords are normalized 0-1, so scale x by the source aspect ratio
-    # before measuring angles (assumes 16:9 YouTube video)
-    batch = _load_reference_batch(path, batch_index)
-    scaled = [{k: [(x * aspect, y) for x, y in pts] for k, pts in stroke.items()} for stroke in batch]
-    curves = average_angle_curves(scaled)
-    if curves is None:
-        raise ValueError(f"No usable right-side strokes in reference batch {batch_index} of {path}")
-    return curves
-
-
-def compare_angle_curves(knee_user, body_user, knee_ref, body_ref):
-    # Same output shape as compare_ref, for curves that are already computed
-    abs_knee_dist = [abs(u - r) for u, r in zip(knee_user, knee_ref)]
-    abs_body_dist = [abs(u - r) for u, r in zip(body_user, body_ref)]
-    max_knee_diff = max(abs_knee_dist)
-    max_body_diff = max(abs_body_dist)
-    return (knee_user, body_user, knee_ref, body_ref,
-            max_knee_diff, abs_knee_dist.index(max_knee_diff),
-            max_body_diff, abs_body_dist.index(max_body_diff))
-
-
-def local_feedback(comparison, timing=None):
-    # Deterministic cue used when the LLM is unavailable
-    _, body_user, _, body_ref, max_knee_d, max_knee_l, max_body_d, max_body_l = comparison
-    where = (lambda pct: timing.describe(pct).split(" (")[0]) if timing else (lambda pct: f"around {pct}% of the stroke")
-    if max_body_d >= max_knee_d:
-        cue = f"Watch your body angle {where(max_body_l)}, it's {round(max_body_d)} degrees off the reference."
+def local_feedback(body_user, timing=None):
+    # Used when the LLM is unavailable: reports the athlete's own numbers, without judging them
+    layback = round(-min(body_user))
+    if layback > 0:
+        cue = f"You're laying back {layback} degrees at the finish."
     else:
-        cue = f"Watch your knee angle {where(max_knee_l)}, it's {round(max_knee_d)} degrees off the reference."
-    user_finish = body_user.index(min(body_user)) + 1
-    ref_finish = body_ref.index(min(body_ref)) + 1
-    if abs(user_finish - ref_finish) >= 5:
-        timing = "early" if user_finish < ref_finish else "late"
-        cue += f" You're reaching the finish {timing}, at {user_finish}% instead of {ref_finish}%."
+        cue = "You're not laying back past vertical at the finish."
+    if timing and 0 < timing.drive_share < 1:
+        ratio = (1 - timing.drive_share) / timing.drive_share
+        cue = f"Your drive to recovery ratio is 1 to {ratio:.1f}. {cue}"
     return cue
 
 
@@ -539,17 +478,18 @@ def strip_asterisks(text):
     return re.sub(r"\*+", "", text)
 
 
-def coaching_feedback(comparison, use_llm=True, timing=None, ref_timing=None):
+def coaching_feedback(knee_user, body_user, use_llm=True, timing=None, style=None):
     # Returns (text, generated_by_llm); never raises so a live session can't crash on it
-    # timing / ref_timing: StrokeTiming catch/finish markers for the user and reference curves
+    # timing: StrokeTiming catch/finish markers for the user curves
+    # style: stroke_styles row for the LLM prompt (None = default); local_feedback ignores it
     if use_llm and os.environ.get("OPENAI_API_KEY"):
         try:
-            text = gpt_wrapper(*comparison, timing=timing, ref_timing=ref_timing)
+            text = gpt_wrapper(knee_user, body_user, timing=timing, style=style)
             if text:
                 return strip_asterisks(text).strip(), True
         except Exception as exc:
             print(f"LLM feedback failed, using local fallback: {exc}")
-    return local_feedback(comparison, timing), False
+    return local_feedback(body_user, timing), False
 
 if __name__ == '__main__':
 
@@ -569,7 +509,7 @@ if __name__ == '__main__':
     list2 = stack_poses(p_x,p_y)
 
     knee_u, body_u, knee_r, body_r, knee_d, knee_l, body_d, body_l = compare_ref(list2, list1)
-    feedback = gpt_wrapper(knee_u,body_u,knee_r,body_r, knee_d, knee_l, body_d, body_l)
+    feedback = gpt_wrapper(knee_u, body_u)
 
     print(feedback)
     '''
