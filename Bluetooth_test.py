@@ -6,6 +6,7 @@ window of the last few strokes, gets coaching cues from OpenAI
 (toolbox.gpt_wrapper) and speaks them with Google Cloud TTS.
 
     python Bluetooth_test.py                      # webcam 0, spoken coaching
+    python Bluetooth_test.py --style "Default"    # use a saved style, skip the add-a-style prompt
     python Bluetooth_test.py --video test_dir/satvik_erg.mp4 --headless --no-voice --offline
     python Bluetooth_test.py --say "Quick TTS test"
 """
@@ -32,6 +33,7 @@ except (ImportError, OSError):  # OSError: PortAudio library missing
 
 import main as prototype  # pose helpers from the original prototype
 import pose_compat
+import stroke_styles
 import toolbox  # also loads .env (OPENAI_API_KEY)
 
 
@@ -136,7 +138,8 @@ def speak(text: str) -> bool:
 class Coach:
     """Runs analysis -> feedback -> speech on a background thread, one cue at a time."""
 
-    def __init__(self, use_llm=True, voice=True):
+    def __init__(self, use_llm=True, voice=True, style=None):
+        self.style = style  # stroke_styles row the cues aim for (None = default)
         self.last_timing = None  # averaged catch/finish markers of the last analysed window
         self.use_llm = use_llm
         self.voice = voice
@@ -174,7 +177,7 @@ class Coach:
             if timing and timing.drive_s is not None:
                 print(f"[coach] drive {timing.drive_s:.2f}s, recovery {timing.recovery_s:.2f}s")
             self.status = "thinking"
-            text, generated = toolbox.coaching_feedback(*curves, self.use_llm, timing)
+            text, generated = toolbox.coaching_feedback(*curves, self.use_llm, timing, self.style)
             self.last_feedback = text
             self.cues_given += 1
             print(f"\n[coach{' (AI)' if generated else ''}] {text}\n")
@@ -252,7 +255,7 @@ def draw_overlay(img, display, knee_angle, body_angle, detector, window_len, win
 
 # ------------------Main loop------------------
 
-def run(source=0, window=3, headless=False, voice=True, use_llm=True):
+def run(source=0, window=3, headless=False, voice=True, use_llm=True, style=None):
     cap = cv2.VideoCapture(source)
     if not cap.isOpened():
         raise SystemExit(f"Could not open video source {source!r}. On macOS, allow camera access for your terminal/VS Code.")
@@ -261,7 +264,7 @@ def run(source=0, window=3, headless=False, voice=True, use_llm=True):
     pose = pose_compat.Pose(min_detection_confidence=0.85, min_tracking_confidence=0.85)
     detector = toolbox.StrokeDetector()
     strokes = deque(maxlen=window)  # sliding window of the most recent valid strokes
-    coach = Coach(use_llm=use_llm, voice=voice)
+    coach = Coach(use_llm=use_llm, voice=voice, style=style)
     smooth = {}
     side = None
     last_seen = None
@@ -326,6 +329,7 @@ def main():
     parser.add_argument("--camera", type=int, default=0, help="camera index (default 0)")
     parser.add_argument("--video", help="analyze a video file instead of the camera")
     parser.add_argument("--window", type=int, default=3, help="strokes averaged per cue (default 3)")
+    parser.add_argument("--style", help="name of a saved stroke style; skips the add-a-style prompt")
     parser.add_argument("--headless", action="store_true", help="don't open a video window")
     parser.add_argument("--no-voice", action="store_true", help="print cues instead of speaking them")
     parser.add_argument("--offline", action="store_true", help="use local feedback instead of OpenAI")
@@ -335,12 +339,23 @@ def main():
     if args.say:
         speak(args.say)
         return
+    style = None
+    if args.style:
+        try:
+            style = stroke_styles.find_style(args.style)
+        except ValueError as exc:
+            parser.error(str(exc))
+    elif not args.headless and not args.offline:  # offline cues don't use a style
+        style = stroke_styles.prompt_for_style()
+    if style:
+        print(f"Coaching towards the '{style['name']}' stroke style.")
     summary = run(
         source=args.video if args.video else args.camera,
         window=args.window,
         headless=args.headless,
         voice=not args.no_voice,
         use_llm=not args.offline,
+        style=style,
     )
     print(f"Done: {summary['strokes']} strokes, {summary['cues']} cues.")
 

@@ -14,6 +14,7 @@ The repo has two separate halves:
 | `main.py` | Live OpenCV-window prototype. Runs on `test_dir/satvik_erg.mp4`, draws the skeleton, angle arcs, angular velocity, stroke rate and count. Appends each detected stroke's pixel coordinates to `user_strokes.json`. Logic sits directly under `if __name__ == '__main__'` (marked `#TODO: Refactor!!`). |
 | `pose_compat.py` | Shim with the legacy `mp.solutions.pose` interface (`Pose(...).process(rgb)` → `.pose_landmarks.landmark`, `draw_landmarks`, `POSE_CONNECTIONS`), built on the MediaPipe Tasks `PoseLandmarker` in VIDEO mode. Auto-downloads `models/pose_landmarker_full.task` (gitignored). All root scripts use it as `mpPose`/`mpDraw`. |
 | `toolbox.py` | Analysis helpers: angle math (`calc_angles`), time-normalization to 100 samples (`normalize_t`, `process_poses`, `stack_poses`), `compare_ref` (per-% angle deviation and RMSE), `stroke_metrics` (body open/close timing, velocities and key angles of the user stroke as prompt text, with no reference metrics), and `gpt_wrapper` (sends those to OpenAI for a cue). The real-time helpers are `StrokeDetector` (a streaming port of `main.py`'s detector), `average_angle_curves`, and `coaching_feedback` (`gpt_wrapper` with a `local_feedback` fallback that reports the drive-to-recovery ratio and layback angle). None of these use `ten_strokes.json`. Its `__main__` compares `user_strokes[3]` against `ten_strokes[0][3]`. |
+| `stroke_styles.py` | SQLite store (`stroke_styles.db`, gitignored, created on first use) of user-written stroke styles. Each row has a name plus qualitative `catch`, `drive`, `finish` and `recovery` text, which `gpt_wrapper(style=...)` puts in the "Optimal stroke" section of its system prompt. Row 1 is the default, seeded from `DEFAULT_STYLE`; editing that dict does not change an existing database. Also holds the Tk dialog that asks whether to add a style and shows the text boxes. `prompt_for_style` runs it in a subprocess to keep Tk and OpenCV windows apart. |
 | `stroke_counter.py` | Builds the reference dataset. `check_validity(path)` finds 10 contiguous "good" strokes (stable rate within 7 spm, shoulder travel > 0.25 of frame width) and **appends** them to `ten_strokes.json`. Runs at import time on a hardcoded `test_dir/...` video. |
 | `youtube_extraction.py` | Downloads YouTube videos into `test_dir/` with `pytubefix`. The YouTube Data API search pipeline below the download call is commented out (it would need `YOUTUBE_API_KEY`). |
 | `check_validity.py` | Checks whether the first video in `Videos/` shows a clear side profile by sampling 10 mid-video frames (uses `moviepy`). |
@@ -40,7 +41,9 @@ python main.py          # needs test_dir/satvik_erg.mp4, opens a cv2 window
 python toolbox.py       # stroke comparison + OpenAI call
 
 # Live coach
-python Bluetooth_test.py                      # webcam, spoken cues
+python Bluetooth_test.py                      # asks to add a stroke style, then webcam with spoken cues
+python Bluetooth_test.py --style "Default"    # use a saved style, no prompt
+python stroke_styles.py                       # only add a style
 python Bluetooth_test.py --video test_dir/satvik_erg.mp4 --headless --no-voice --offline   # deterministic smoke test
 python Bluetooth_test.py --say "test"         # TTS only
 ```

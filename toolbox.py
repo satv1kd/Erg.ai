@@ -1,12 +1,15 @@
 import math
 import json
 import re
+import textwrap
 from dataclasses import dataclass
 import numpy as np
 import os
 import matplotlib.pyplot as plt
 from openai import OpenAI
 from dotenv import load_dotenv
+
+import stroke_styles
 
 load_dotenv(override=True)
 
@@ -184,19 +187,15 @@ def stroke_metrics(knee_user, body_user, timing=None):
     negative leaning back). Knee angle is 180° with the leg straight, smaller when bent.
      """
 
-def gpt_wrapper(knee_user, body_user, timing=None):
-    # Only the athlete's own metrics are sent; the model judges them against the optimal stroke text
-    system = """
+def gpt_wrapper(knee_user, body_user, timing=None, style=None):
+    # Only the athlete's own metrics are sent; the model judges them against the style text
+    # style: a stroke_styles row describing the optimal stroke; None uses the default (row 1)
+    optimal_stroke = textwrap.indent(stroke_styles.format_style(style or stroke_styles.get_style()), "    ")
+    system = f"""
     You are an experienced rowing coach providing feedback on an athlete's erg stroke. 
 
     Optimal stroke (slight variations are fine but user strokes should follow this):
-    - Body held forward in the catch and stable during first half of drive
-        - Hips and torso should move as one unit 
-    - Body opens through second half of drive as hips are moving
-        - Don't open the back as soon as you push with the legs
-    - For the recovery reset arms first, then the body, then finally the knees
-        - Arms and body must be set in recovery position before the slide moves
-        - Small overlap between body and arm motion is fine, especially at higher stroke ratings
+{optimal_stroke}
 
     Rules:
     - Give exactly 1-2 coaching cues, prioritized by impact
@@ -451,12 +450,13 @@ def strip_asterisks(text):
     return re.sub(r"\*+", "", text)
 
 
-def coaching_feedback(knee_user, body_user, use_llm=True, timing=None):
+def coaching_feedback(knee_user, body_user, use_llm=True, timing=None, style=None):
     # Returns (text, generated_by_llm); never raises so a live session can't crash on it
     # timing: StrokeTiming catch/finish markers for the user curves
+    # style: stroke_styles row for the LLM prompt (None = default); local_feedback ignores it
     if use_llm and os.environ.get("OPENAI_API_KEY"):
         try:
-            text = gpt_wrapper(knee_user, body_user, timing=timing)
+            text = gpt_wrapper(knee_user, body_user, timing=timing, style=style)
             if text:
                 return strip_asterisks(text).strip(), True
         except Exception as exc:
