@@ -40,7 +40,6 @@ VOICE = "en-US-Chirp3-HD-Kore"  # ~0.6s per cue vs ~3.2s for Gemini-TTS Kore, bu
 LANGUAGE = "en-US"
 SAMPLE_RATE = 24000             # Chirp3-HD native rate; streamed as 16-bit mono PCM
 
-REFERENCE_PATH = "ten_strokes.json"
 FRAME_WIDTH = 1280        # frames are resized to this width (keeps overlay text sizes sane)
 EMA_ALPHA = 0.275         # main.py's smoothing value
 VERT_SCALE = 1.2          # main.py's ghost body line length
@@ -137,9 +136,7 @@ def speak(text: str) -> bool:
 class Coach:
     """Runs analysis -> feedback -> speech on a background thread, one cue at a time."""
 
-    def __init__(self, reference, use_llm=True, voice=True, ref_timing=None):
-        self.reference = reference  # (knee curve, body curve)
-        self.ref_timing = ref_timing  # reference catch/finish markers (toolbox.StrokeTiming)
+    def __init__(self, use_llm=True, voice=True):
         self.last_timing = None  # averaged catch/finish markers of the last analysed window
         self.use_llm = use_llm
         self.voice = voice
@@ -173,12 +170,11 @@ class Coach:
             curves = toolbox.average_angle_curves(poses)
             if curves is None:
                 return
-            comparison = toolbox.compare_angle_curves(*curves, *self.reference)
             self.last_timing = timing
             if timing and timing.drive_s is not None:
                 print(f"[coach] drive {timing.drive_s:.2f}s, recovery {timing.recovery_s:.2f}s")
             self.status = "thinking"
-            text, generated = toolbox.coaching_feedback(comparison, self.use_llm, timing, self.ref_timing)
+            text, generated = toolbox.coaching_feedback(*curves, self.use_llm, timing)
             self.last_feedback = text
             self.cues_given += 1
             print(f"\n[coach{' (AI)' if generated else ''}] {text}\n")
@@ -256,8 +252,7 @@ def draw_overlay(img, display, knee_angle, body_angle, detector, window_len, win
 
 # ------------------Main loop------------------
 
-def run(source=0, window=3, headless=False, voice=True, use_llm=True, reference_path=REFERENCE_PATH):
-    reference = toolbox.load_reference_curves(reference_path)
+def run(source=0, window=3, headless=False, voice=True, use_llm=True):
     cap = cv2.VideoCapture(source)
     if not cap.isOpened():
         raise SystemExit(f"Could not open video source {source!r}. On macOS, allow camera access for your terminal/VS Code.")
@@ -266,7 +261,7 @@ def run(source=0, window=3, headless=False, voice=True, use_llm=True, reference_
     pose = pose_compat.Pose(min_detection_confidence=0.85, min_tracking_confidence=0.85)
     detector = toolbox.StrokeDetector()
     strokes = deque(maxlen=window)  # sliding window of the most recent valid strokes
-    coach = Coach(reference, use_llm=use_llm, voice=voice, ref_timing=toolbox.load_reference_timing(reference_path))
+    coach = Coach(use_llm=use_llm, voice=voice)
     smooth = {}
     side = None
     last_seen = None
@@ -331,7 +326,6 @@ def main():
     parser.add_argument("--camera", type=int, default=0, help="camera index (default 0)")
     parser.add_argument("--video", help="analyze a video file instead of the camera")
     parser.add_argument("--window", type=int, default=3, help="strokes averaged per cue (default 3)")
-    parser.add_argument("--reference", default=REFERENCE_PATH, help="reference strokes JSON")
     parser.add_argument("--headless", action="store_true", help="don't open a video window")
     parser.add_argument("--no-voice", action="store_true", help="print cues instead of speaking them")
     parser.add_argument("--offline", action="store_true", help="use local feedback instead of OpenAI")
@@ -347,7 +341,6 @@ def main():
         headless=args.headless,
         voice=not args.no_voice,
         use_llm=not args.offline,
-        reference_path=args.reference,
     )
     print(f"Done: {summary['strokes']} strokes, {summary['cues']} cues.")
 
